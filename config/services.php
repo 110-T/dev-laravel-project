@@ -26,6 +26,7 @@ return [
         'key' => env('AWS_ACCESS_KEY_ID'),
         'secret' => env('AWS_SECRET_ACCESS_KEY'),
         'region' => env('AWS_DEFAULT_REGION', 'us-east-1'),
+        'bounce_queue_url' => env('SES_BOUNCE_SQS_QUEUE_URL'),
     ],
 
     'slack' => [
