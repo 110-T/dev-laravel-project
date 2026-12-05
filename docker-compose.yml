@@ -1,0 +1,80 @@
+name: ses-bounce-mail-verification
+
+services:
+    nginx:
+        build: ./docker/nginx
+        # container_nameを指定すると複数プロジェクト名を分けてもこの名前が使用されてしまい、複数起動が出来ないのでコメントアウトする
+        # container_name: "nginx"
+        ports:
+         - "8082:80"
+        restart: always
+        volumes:
+         - .:/var/www
+        depends_on:
+         - php-fpm
+
+    php-fpm:
+        build: ./docker/php-fpm
+        # container_name: "php-fpm"
+        restart: always
+        volumes:
+         - .:/var/www
+        working_dir: /var/www
+        # links:
+        #  - mysql
+        # depends_on:
+        #  - mysql
+
+    # キュー(QUEUE_CONNECTION=database)のworker。認証系の通知メールはここから送られる。
+    # workerはコードをメモリに保持するため、PHPを変更したら
+    # `docker compose exec -T php-fpm php artisan queue:restart` で再起動させる。
+    # queue:
+    #     build: ./docker/php-fpm
+    #     restart: always
+    #     volumes:
+    #      - .:/var/www
+    #     working_dir: /var/www
+    #     depends_on:
+    #      - mysql
+    #     command: ["php", "artisan", "queue:work", "--sleep=3", "--max-time=3600"]
+
+    composer:
+        build: ./docker/composer
+        # container_name: "composer"
+        volumes:
+         - .:/var/www
+        working_dir: /var/www
+
+    # node:
+    #     image: node:24-alpine
+    #     # container_name: "node"
+    #     restart: unless-stopped
+    #     ports:
+    #      - "5174:5173"
+    #     volumes:
+    #      - .:/var/www
+    #     working_dir: /var/www
+    #     # コマンド実行用の常駐コンテナ。`docker compose exec -T node npm run ...` で使用する。
+    #     command: ["sh", "-c", "tail -f /dev/null"]
+
+    # mysql:
+    #     image: mysql:8.0
+    #     # container_name: "mysql"
+    #     ports:
+    #      - 33308:3306
+    #     restart: always
+    #     volumes:
+    #      - ./docker/mysql-data/sql:/var/tmp/sql
+    #      # テスト用DBの作成スクリプト。data directoryが空の初回起動時のみ実行される
+    #      - ./docker/mysql-data/init:/docker-entrypoint-initdb.d
+    #      - mysql-data:/var/lib/mysql
+    #     environment:
+    #         MYSQL_DATABASE: kakeibo-db
+    #         MYSQL_USER: kakeibo-user
+    #         MYSQL_PASSWORD: kakeibo-password
+    #         MYSQL_ROOT_PASSWORD: root
+    #         TZ: "Asia/Tokyo"
+    #     command: mysqld --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+
+# volumes:
+#     mysql-data:
