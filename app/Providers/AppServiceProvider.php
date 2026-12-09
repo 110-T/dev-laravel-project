@@ -18,10 +18,10 @@ class AppServiceProvider extends ServiceProvider
             ...$this->awsClientConfig(),
         ]));
 
-        $this->app->bind(SqsClient::class, fn (): SqsClient => new SqsClient([
-            'version' => '2012-11-05',
-            ...$this->awsClientConfig(),
-        ]));
+        // $this->app->bind(SqsClient::class, fn (): SqsClient => new SqsClient([
+            // 'version' => '2012-11-05',
+            // ...$this->awsClientConfig(),
+        // ]));
     }
 
     /**

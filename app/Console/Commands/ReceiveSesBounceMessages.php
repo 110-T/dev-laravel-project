@@ -2,43 +2,34 @@
 
 namespace App\Console\Commands;
 
-use Aws\Exception\AwsException;
 use Aws\Sqs\SqsClient;
-use Illuminate\Console\Attributes\Description;
-use Illuminate\Console\Attributes\Signature;
 use Illuminate\Console\Command;
-use Illuminate\Support\Facades\Storage;
-use Illuminate\Support\Str;
+use Illuminate\Support\Facades\Log;
 
-#[Signature('app:receive-ses-bounce-messages
-    {--queue-url= : SQS キューURL（未指定時は SES_BOUNCE_SQS_QUEUE_URL）}
-    {--wait-time=10 : ロングポーリングの待機秒数（0〜20）}')]
-#[Description('SQS から SES バウンス通知メッセージを全件受信し、ファイルに書き出してからメッセージを削除する')]
 class ReceiveSesBounceMessages extends Command
 {
-    public const string OUTPUT_DIRECTORY = 'ses-bounces';
+    const BATCH_NAME = 'メール';
+    const BATCH_ID = '999999';
 
-    private const int MAX_NUMBER_OF_MESSAGES = 10;
+    const MAX_NUMBER_OF_MESSAGES = 10;
+    const WAIT_TIME_SECONDS = 20;
+    const VISIBILITY_TIMEOUT = 300;
+
+    /** @var string */
+    protected $signature = 'app:receive-ses-bounce-messages';
+
+    /** @var string */
+    protected $description = '検証用';
+
+    public $stackTrace = [];
 
     /**
-     * Execute the console command.
+     * バッチの処理
      */
-    public function handle(SqsClient $sqsClient): int
+    public function handle()
     {
-        $queueUrl = (string) ($this->option('queue-url') ?: config('services.ses.bounce_queue_url'));
-        $waitTimeSeconds = (int) $this->option('wait-time');
-
-        if (blank($queueUrl)) {
-            $this->error('キューURLが未設定です。SES_BOUNCE_SQS_QUEUE_URL を設定するか --queue-url を指定してください。');
-
-            return self::FAILURE;
-        }
-
-        if ($waitTimeSeconds < 0 || $waitTimeSeconds > 20) {
-            $this->error('--wait-time は 0〜20 の範囲で指定してください。');
-
-            return self::FAILURE;
-        }
+        // バッチ起動開始日時取得
+        $startDate = date('Y-m-d H:i:s');
 
         $savedCount = 0;
 
@@ -46,12 +37,18 @@ class ReceiveSesBounceMessages extends Command
         $failedMessageIds = [];
 
         try {
+
+            $sqsClient = $this->createSqsClient();
+
             while (true) {
                 $result = $sqsClient->receiveMessage([
-                    'QueueUrl' => $queueUrl,
+                    'QueueUrl' => config('services.sqs.bounce_queue_url'),
                     'MaxNumberOfMessages' => self::MAX_NUMBER_OF_MESSAGES,
-                    'WaitTimeSeconds' => $waitTimeSeconds,
+                    'WaitTimeSeconds' => self::WAIT_TIME_SECONDS,
+                    'VisibilityTimeout' => self::VISIBILITY_TIMEOUT,
                 ]);
+
+                Log::info('AWSResult: '.print_r($result, true));
 
                 /** @var array<int, array{MessageId: string, ReceiptHandle: string, Body: string}> $messages */
                 $messages = $result->get('Messages') ?? [];
@@ -69,22 +66,17 @@ class ReceiveSesBounceMessages extends Command
 
                     $hasNewMessage = true;
 
-                    $filePath = $this->writeMessageToFile($message);
+                    $content = $message['Body'];
 
-                    if ($filePath === null) {
-                        $failedMessageIds[$message['MessageId']] = true;
-                        $this->error("ファイル書き出しに失敗したため削除しません。 MessageId: {$message['MessageId']}");
-
-                        continue;
-                    }
+                    Log::info($content);
 
                     $sqsClient->deleteMessage([
-                        'QueueUrl' => $queueUrl,
+                        'QueueUrl' => config('services.sqs.bounce_queue_url'),
                         'ReceiptHandle' => $message['ReceiptHandle'],
                     ]);
 
                     $savedCount++;
-                    $this->line("保存・削除しました: {$filePath}");
+                    Log::info("登録しました: {$message['MessageId']}");
                 }
 
                 // 書き出しに失敗したメッセージしか返ってこない場合は無限ループを避けて終了する
@@ -92,63 +84,44 @@ class ReceiveSesBounceMessages extends Command
                     break;
                 }
             }
-        } catch (AwsException $exception) {
-            $this->error('SQS の操作に失敗しました: '.($exception->getAwsErrorMessage() ?? $exception->getMessage()));
-
-            return self::FAILURE;
+            $result = 'success';
+        } catch (\Exception $e) {
+            $this->log('error', 'エラー発生');
+            Log::error($e);
+            $result = 'failure';
         }
 
         $this->info("処理が完了しました。 保存件数: {$savedCount} / 失敗件数: ".count($failedMessageIds));
 
-        return $failedMessageIds === [] ? self::SUCCESS : self::FAILURE;
+        return $result;
+    }
+
+    private function createSqsClient(): SqsClient
+    {
+        $clientConfig = ['region' => config('services.sqs.region')];
+
+        if (filled(config('services.sqs.key')) && filled(config('services.sqs.secret'))) {
+            $clientConfig['credentials'] = [
+                'key' => config('services.sqs.key'),
+                'secret' => config('services.sqs.secret'),
+            ];
+        }
+
+        return new SqsClient([
+            'version' => 'latest',
+            ...$clientConfig,
+        ]);
     }
 
     /**
-     * SQS メッセージ内の SES 通知をファイルに書き出し、保存先のパスを返す。失敗時は null。
-     *
-     * @param  array{MessageId: string, Body: string}  $message
+     * @param string $level
+     * @param string $logText
      */
-    private function writeMessageToFile(array $message): ?string
+    public function log($level, $logText)
     {
-        $content = $this->extractNotification($message['Body']);
-        $notificationType = Str::slug((string) data_get(json_decode($content, true), 'notificationType', 'unknown'));
-
-        $filePath = sprintf(
-            '%s/%s_%s_%s.json',
-            self::OUTPUT_DIRECTORY,
-            now()->format('Ymd_His'),
-            $notificationType,
-            $message['MessageId'],
-        );
-
-        if (! Storage::disk('local')->put($filePath, $content)) {
-            return null;
-        }
-
-        return Storage::disk('local')->path($filePath);
+        $time = date('Y-m-d H:i:s');
+        Log::$level($logText);
+        $this->stackTrace[] = "[{$time}]{$level}: {$logText}";
     }
 
-    /**
-     * SNS 経由のメッセージなら Message 部分（SES 通知本体）を取り出し、整形した JSON を返す。
-     * JSON として解釈できない場合は本文をそのまま返す。
-     */
-    private function extractNotification(string $body): string
-    {
-        $decodedBody = json_decode($body, true);
-
-        if (! is_array($decodedBody)) {
-            return $body;
-        }
-
-        // SNS のエンベロープ（Raw message delivery 無効時）の場合は Message を展開する
-        if (isset($decodedBody['Type'], $decodedBody['Message']) && is_string($decodedBody['Message'])) {
-            $decodedMessage = json_decode($decodedBody['Message'], true);
-
-            if (is_array($decodedMessage)) {
-                $decodedBody = $decodedMessage;
-            }
-        }
-
-        return json_encode($decodedBody, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-    }
 }
